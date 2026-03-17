@@ -14,7 +14,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from PIL import Image
-from torch.utils.data import Dataset, dataloader, distributed
+from torch.utils.data import Dataset, dataloader, distributed, Sampler
 
 from ultralytics.cfg import IterableSimpleNamespace
 from ultralytics.data.dataset import GroundingDataset, YOLODataset, YOLOMultiModalDataset
@@ -29,9 +29,195 @@ from ultralytics.data.loaders import (
     autocast_list,
 )
 from ultralytics.data.utils import IMG_FORMATS, VID_FORMATS
-from ultralytics.utils import RANK, colorstr
+from ultralytics.utils import RANK, LOGGER, colorstr
 from ultralytics.utils.checks import check_file
 from ultralytics.utils.torch_utils import TORCH_2_0
+
+
+class BalancedDistributedSampler(Sampler):
+    """
+    A distributed sampler for imbalanced/long-tail object detection datasets.
+
+    This sampler ensures that rare classes are oversampled and frequent classes are
+    undersampled during training to achieve a balanced learning process.
+
+    Features:
+    1. Rarest-class-first image assignment.
+    2. Square-root smoothing for sampling probability.
+    3. Global cursor-based deduplication across epochs.
+    4. Constant epoch scale matching the original dataset size.
+    """
+
+    def __init__(self, dataset, total_epochs: int, batch_size: int, target_size: int = None, shuffle: bool = True):
+        """
+        Initializes the BalancedDistributedSampler.
+
+        Args:
+            dataset (Dataset): The dataset object containing labels and images.
+            total_epochs (int): Total number of epochs planned for training.
+            batch_size (int): Number of samples per batch.
+            target_size (int, optional): Target number of samples per epoch. Defaults to len(dataset).
+            shuffle (bool, optional): Whether to shuffle indices within each epoch. Defaults to True.
+        """
+        self.dataset = dataset
+        self.total_epochs = total_epochs
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.labels = dataset.labels
+        self.target_size = target_size or len(dataset)
+
+        self.img_to_class, self.class_to_imgs, self.class_counts = self._parse_and_assign_classes()
+        self.class_sample_counts = self._compute_balanced_counts()
+        self.global_plan = self._generate_global_plan()
+        self.current_epoch = 0
+
+        # Log the strategy summary only on the main process
+        if RANK in {-1, 0}:
+            self._log_summary()
+
+    def _parse_and_assign_classes(self) -> tuple:
+        """
+        Scans labels to calculate global class frequencies and assigns each image to its rarest class.
+
+        Returns:
+            img_to_class (dict): Mapping of image index to its assigned rarest class ID.
+            class_to_imgs (dict): Mapping of class ID to a list of image indices.
+            global_class_counts (dict): Frequency count of each class across the dataset.
+        """
+        global_class_counts = {}
+
+        for label in self.labels:
+            classes = label["cls"].reshape(-1).tolist()
+            for c in classes:
+                c_int = int(c)
+                global_class_counts[c_int] = global_class_counts.get(c_int, 0) + 1
+
+        if not global_class_counts:
+            return {}, {0: list(range(len(self.dataset)))}, {0: 1}
+
+        class_to_imgs = {}
+        img_to_class = {}
+
+        for img_idx, label in enumerate(self.labels):
+            classes = label["cls"].reshape(-1).tolist()
+            rarest_class = -1 if not classes else int(min(classes, key=lambda c: global_class_counts[int(c)]))
+
+            if rarest_class not in class_to_imgs:
+                class_to_imgs[rarest_class] = []
+
+            class_to_imgs[rarest_class].append(img_idx)
+            img_to_class[img_idx] = rarest_class
+
+        return img_to_class, class_to_imgs, global_class_counts
+
+    def _compute_balanced_counts(self) -> dict:
+        """
+        Computes the target sampling count for each class using square-root smoothing.
+
+        Returns:
+            target_counts (dict): Mapping of class ID to its target sample count per epoch.
+        """
+        smoothed_counts = {c: math.sqrt(len(imgs)) for c, imgs in self.class_to_imgs.items()}
+        total_smoothed = sum(smoothed_counts.values())
+
+        target_counts = {}
+        accumulated = 0
+        classes = list(smoothed_counts.keys())
+
+        for i, c in enumerate(classes):
+            if i == len(classes) - 1:
+                target_counts[c] = self.target_size - accumulated
+            else:
+                count = int(round((smoothed_counts[c] / total_smoothed) * self.target_size))
+                target_counts[c] = count
+                accumulated += count
+
+        return target_counts
+
+    def _generate_global_plan(self) -> list:
+        """
+        Generates the global sampling index plan across all epochs.
+
+        Returns:
+            plan (list): A list of lists, where each sublist contains image indices for a specific epoch.
+        """
+        plan = []
+        class_queues = {cls_id: random.sample(imgs, len(imgs)) for cls_id, imgs in self.class_to_imgs.items()}
+        class_cursors = {cls_id: 0 for cls_id in self.class_to_imgs.keys()}
+
+        for _ in range(self.total_epochs):
+            epoch_indices = []
+
+            for cls_id, count in self.class_sample_counts.items():
+                for _ in range(count):
+                    queue = class_queues[cls_id]
+                    cursor = class_cursors[cls_id]
+
+                    epoch_indices.append(queue[cursor])
+                    class_cursors[cls_id] += 1
+
+                    if class_cursors[cls_id] >= len(queue):
+                        random.shuffle(queue)
+                        class_queues[cls_id] = queue
+                        class_cursors[cls_id] = 0
+
+            if self.shuffle:
+                random.shuffle(epoch_indices)
+            plan.append(epoch_indices)
+
+        return plan
+
+    def set_epoch(self, epoch: int):
+        """
+        Updates the current epoch for the sampler.
+
+        Args:
+            epoch (int): The current epoch number.
+        """
+        self.current_epoch = epoch
+
+    def _log_summary(self):
+        """Logs a formatted summary table of the balanced sampling strategy using Ultralytics LOGGER."""
+        LOGGER.info(colorstr("bold", "\n🚀 Balanced Sampler: ") + "Global class-balanced sampling enabled!")
+        LOGGER.info(f"Planned Epochs: {self.total_epochs} | Target Size per Epoch: {self.target_size}")
+
+        # Format table header
+        header = f"{'Class ID':<10} | {'Original Imgs':<15} | {'Target Samples':<15} | {'Ratio':<15}"
+        LOGGER.info("-" * len(header))
+        LOGGER.info(header)
+        LOGGER.info("-" * len(header))
+
+        for cls_id in sorted(self.class_counts.keys()):
+            orig_count = len(self.class_to_imgs.get(cls_id, []))
+            target_count = self.class_sample_counts.get(cls_id, 0)
+            ratio = target_count / orig_count if orig_count > 0 else 0.0
+
+            ratio_str = f"{ratio:.2f}x"
+            if ratio > 1.0:
+                ratio_str += " (Over)"
+            elif ratio < 1.0 and orig_count > 0:
+                ratio_str += " (Under)"
+
+            LOGGER.info(f"{cls_id:<10} | {orig_count:<15} | {target_count:<15} | {ratio_str:<15}")
+
+        LOGGER.info("-" * len(header) + "\n")
+
+    def __iter__(self):
+        """Returns an iterator over the indices for the current epoch, sliced for DDP if applicable."""
+        current_indices = self.global_plan[self.current_epoch]
+
+        if dist.is_available() and dist.is_initialized():
+            world_size = dist.get_world_size()
+            rank = dist.get_rank()
+            current_indices = current_indices[rank::world_size]
+
+        return iter(current_indices)
+
+    def __len__(self) -> int:
+        """Returns the number of samples yielded by this sampler per epoch."""
+        if dist.is_available() and dist.is_initialized():
+            return math.ceil(self.target_size / dist.get_world_size())
+        return self.target_size
 
 
 class InfiniteDataLoader(dataloader.DataLoader):
@@ -314,13 +500,23 @@ def build_dataloader(
     batch = min(batch, len(dataset))
     nd = torch.cuda.device_count()  # number of CUDA devices
     nw = min(os.cpu_count() // max(nd, 1), workers)  # number of workers
-    sampler = (
-        None
-        if rank == -1
-        else distributed.DistributedSampler(dataset, shuffle=shuffle)
-        if shuffle
-        else ContiguousDistributedSampler(dataset)
-    )
+
+    is_train = shuffle
+    use_longtail = getattr(dataset, "data", {}).get("longtail", False)
+
+    if is_train and use_longtail:
+        # Check if dataset has args before attempting to access epochs to prevent AttributeError
+        total_epochs = getattr(getattr(dataset, "args", None), "epochs", 100)
+        sampler = BalancedDistributedSampler(
+            dataset=dataset,
+            total_epochs=total_epochs,
+            batch_size=batch,
+            shuffle=True
+        )
+        shuffle = False
+    else:
+        sampler = None if rank == -1 else distributed.DistributedSampler(dataset, shuffle=shuffle)
+
     generator = torch.Generator()
     generator.manual_seed(6148914691236517205 + RANK)
     return InfiniteDataLoader(
@@ -329,12 +525,10 @@ def build_dataloader(
         shuffle=shuffle and sampler is None,
         num_workers=nw,
         sampler=sampler,
-        prefetch_factor=4 if nw > 0 else None,  # increase over default 2
         pin_memory=nd > 0 and pin_memory,
         collate_fn=getattr(dataset, "collate_fn", None),
         worker_init_fn=seed_worker,
         generator=generator,
-        drop_last=drop_last and len(dataset) % batch != 0,
     )
 
 
